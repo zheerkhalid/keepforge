@@ -3,6 +3,12 @@
 All notable changes to KeepForge are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.1] - 2026-12-19
+
+### Changed
+
+- Updated dependencies: security fixes (serde_json, url) and replacements for yanked crates. No change in behaviour.
+
 ## [1.2.0] - 2026-11-26
 
 Vaults made with 1.0 and 1.1 open as they are. The vault gains one field, the saved Exposure check results; older versions ignore it.
