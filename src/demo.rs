@@ -15,6 +15,20 @@ pub const DEMO_EMAIL: &str = "alex.morgan@example.com";
 pub const DEMO_KURDISH_TITLE: &str =
     "\u{626}\u{6CC}\u{645}\u{6D5}\u{6CC}\u{6B5}\u{6CC} \u{6A9}\u{627}\u{631}";
 
+/// Invented backups for the "Restore a backup" list.
+pub fn backups(now: i64) -> Vec<crate::store::Backup> {
+    [(3_600, 118_900), (90_000, 118_700), (400_000, 114_600)]
+        .into_iter()
+        .enumerate()
+        .map(|(n, (age, len))| crate::store::Backup {
+            path: format!("{DEMO_PATH}.bak{}", n + 1).into(),
+            saved: now - age,
+            len,
+            problem: None,
+        })
+        .collect()
+}
+
 pub const DEMO_PATH: &str = "C:\\Users\\Alex\\Documents\\Personal.kfv";
 
 #[allow(clippy::too_many_arguments)]

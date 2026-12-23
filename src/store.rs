@@ -1,7 +1,7 @@
 //! An unlocked vault and its file: atomic saves, rolling backups, detecting
 //! changes made by another device, merging, and one-instance-per-file.
 
-use crate::model::{Attachment, Id, Vault};
+use crate::model::{Attachment, HistoryEntry, Id, Item, Vault};
 use crate::secret::{random_array, SecretBytes, SessionKey};
 use crate::util;
 use crate::vaultfile::{self, Credentials, KdfParams, Sealer, VaultError};
@@ -55,6 +55,13 @@ pub fn rotate_backups(path: &Path, keep: u32) -> std::io::Result<()> {
     if keep == 0 || !path.exists() {
         return Ok(());
     }
+    // The copy comes first: on a full disk it fails before an older backup
+    // had to make way for it.
+    let fresh = backup_path(path, 0);
+    if let Err(e) = std::fs::copy(path, &fresh) {
+        let _ = std::fs::remove_file(&fresh);
+        return Err(e);
+    }
     let _ = std::fs::remove_file(backup_path(path, keep));
     for n in (1..keep).rev() {
         let from = backup_path(path, n);
@@ -62,8 +69,69 @@ pub fn rotate_backups(path: &Path, keep: u32) -> std::io::Result<()> {
             std::fs::rename(&from, backup_path(path, n + 1))?;
         }
     }
-    std::fs::copy(path, backup_path(path, 1))?;
-    Ok(())
+    std::fs::rename(&fresh, backup_path(path, 1))
+}
+
+/// A rolling backup lying next to a vault.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Backup {
+    pub path: PathBuf,
+    /// When the vault was saved in this state (Unix time).
+    pub saved: i64,
+    pub len: u64,
+    /// Why it cannot be used, judged by its plain header; the password is
+    /// needed to say more.
+    pub problem: Option<String>,
+}
+
+/// The backups of a vault, newest first.
+pub fn list_backups(path: &Path) -> Vec<Backup> {
+    let mut out: Vec<Backup> = (0..=50)
+        .map(|n| backup_path(path, n))
+        .filter_map(|p| {
+            let meta = std::fs::metadata(&p).ok().filter(|m| m.is_file())?;
+            let saved = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs() as i64);
+            let problem = match read_file(&p) {
+                Ok(bytes) => vaultfile::parse_header(&bytes).err().map(|e| e.to_string()),
+                Err(e) => Some(e),
+            };
+            Some(Backup {
+                path: p,
+                saved,
+                len: meta.len(),
+                problem,
+            })
+        })
+        .collect();
+    out.sort_by_key(|b| std::cmp::Reverse(b.saved));
+    out
+}
+
+/// Puts a backup in the vault's place. What was there is kept beside it as
+/// `<name>.replaced-<time>`; its path is returned (`None` when the vault file
+/// was gone).
+pub fn restore_backup(path: &Path, backup: &Path, now: i64) -> Result<Option<PathBuf>, String> {
+    let Some(_lock) = InstanceLock::acquire(path) else {
+        return Err(OpenError::AlreadyOpen.to_string());
+    };
+    let bytes = read_file(backup)?;
+    vaultfile::parse_header(&bytes).map_err(|e| e.to_string())?;
+    let kept = if path.exists() {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".replaced-{now}"));
+        let kept = path.with_file_name(name);
+        std::fs::copy(path, &kept)
+            .map_err(|e| format!("Could not keep a copy of the present file: {e}"))?;
+        Some(kept)
+    } else {
+        None
+    };
+    write_atomic(path, &bytes).map_err(|e| format!("Could not restore the backup: {e}"))?;
+    Ok(kept)
 }
 
 /// Writes `bytes` to a temporary file in the same folder, flushes it to
@@ -95,6 +163,20 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 // One instance per vault file
 // --------------------------------------------------------------------------------------
 
+/// A short name for a vault file, the same however its path is written.
+fn file_key(path: &Path) -> String {
+    // The file may not exist yet (a vault being created), so resolve the
+    // folder and append the file name.
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let folder = folder
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    let canonical = folder.join(path.file_name().unwrap_or_default());
+    let key = canonical.to_string_lossy().to_lowercase();
+    util::hex(&Sha256::digest(key.as_bytes())[..16])
+}
+
 /// A named mutex held while a vault file is open in this process.
 pub struct InstanceLock(HANDLE);
 
@@ -104,20 +186,7 @@ unsafe impl Send for InstanceLock {}
 impl InstanceLock {
     /// `None` when another KeepForge already has this file open.
     pub fn acquire(path: &Path) -> Option<InstanceLock> {
-        // The file may not exist yet (a vault being created), so resolve the
-        // folder and append the file name.
-        let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
-        let folder = folder
-            .and_then(|p| std::fs::canonicalize(p).ok())
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_default();
-        let canonical = folder.join(path.file_name().unwrap_or_default());
-        let key = canonical.to_string_lossy().to_lowercase();
-        let digest = Sha256::digest(key.as_bytes());
-        let name = HSTRING::from(format!(
-            "Local\\KeepForge-vault-{}",
-            util::hex(&digest[..16])
-        ));
+        let name = HSTRING::from(format!("Local\\KeepForge-vault-{}", file_key(path)));
         // SAFETY: plain Win32 call with a valid, NUL-terminated name.
         let handle = unsafe { CreateMutexW(None, false, &name) }.ok()?;
         // SAFETY: reads the calling thread's last error set by CreateMutexW.
@@ -152,8 +221,33 @@ pub struct MergeStats {
     pub kept: usize,
 }
 
+/// Puts the passwords of `other` (the same item from another copy, which is
+/// not used) into the history of `kept`, so that no password is lost when
+/// both copies changed it.
+fn keep_passwords(kept: &mut Item, other: &Item) {
+    let mut found = vec![HistoryEntry {
+        password: other.password.clone(),
+        replaced: other.modified,
+    }];
+    found.extend(other.history.iter().cloned());
+    for entry in found {
+        let known = entry.password.is_empty()
+            || entry.password.same_secret(&kept.password)
+            || kept
+                .history
+                .iter()
+                .any(|h| h.password.same_secret(&entry.password));
+        if !known {
+            kept.history.push(entry);
+        }
+    }
+    kept.history.sort_by_key(|h| std::cmp::Reverse(h.replaced));
+    kept.history.truncate(crate::model::HISTORY_LIMIT);
+}
+
 /// Merges `theirs` into `mine`, item by item: an item only on one side is
 /// kept, and where both sides have it the more recently modified one wins.
+/// The password of the other one goes into the winner's history.
 pub fn merge_newest(mine: &mut Vault, theirs: Vault) -> MergeStats {
     let mut stats = MergeStats::default();
     let their_cache = crate::exposure::Cache::load(&theirs);
@@ -169,10 +263,14 @@ pub fn merge_newest(mine: &mut Vault, theirs: Vault) -> MergeStats {
                 stats.added += 1;
             }
             Some(existing) if item.modified > existing.modified => {
-                *existing = item;
+                let mine = std::mem::replace(existing, item);
+                keep_passwords(existing, &mine);
                 stats.updated += 1;
             }
-            Some(_) => stats.kept += 1,
+            Some(existing) => {
+                keep_passwords(existing, &item);
+                stats.kept += 1;
+            }
         }
     }
     for k in theirs.service_keys {
@@ -231,6 +329,9 @@ pub enum SaveError {
 pub struct OpenVault {
     pub vault: Vault,
     pub sealer: Sealer,
+    /// The keys the file on disk still has, from a change of password until
+    /// the first save after it.
+    previous: Option<Sealer>,
     pub session: Arc<SessionKey>,
     /// `None` for the in-memory demo vault.
     pub path: Option<PathBuf>,
@@ -238,6 +339,16 @@ pub struct OpenVault {
     last_backup: Option<i64>,
     alive: Arc<()>,
     _lock: Option<InstanceLock>,
+}
+
+/// The titles of items `theirs` has new or in a newer state than `mine`.
+pub fn newer_items(mine: &Vault, theirs: &Vault) -> Vec<String> {
+    theirs
+        .items
+        .iter()
+        .filter(|t| mine.item(t.id).is_none_or(|m| t.modified > m.modified))
+        .map(|t| t.title.clone())
+        .collect()
 }
 
 /// Everything a worker thread needs to write the vault.
@@ -254,7 +365,11 @@ pub struct SaveJob {
 
 pub struct Saved {
     pub stamp: FileStamp,
+    /// The salt it was sealed with: tells which keys the file has now.
+    salt: [u8; 32],
     pub backed_up: bool,
+    /// The backup before this save could not be made. The save itself worked.
+    pub backup_problem: Option<String>,
     pub at: i64,
 }
 
@@ -270,14 +385,20 @@ impl SaveJob {
         let bytes = vaultfile::encode(&self.vault, &self.sealer)
             .map_err(|e| SaveError::Io(e.to_string()))?;
         let mut backed_up = false;
+        let mut backup_problem = None;
         if self.make_backup && self.path.exists() {
-            rotate_backups(&self.path, self.backups).map_err(io)?;
-            backed_up = self.backups > 0;
+            match rotate_backups(&self.path, self.backups) {
+                Ok(()) => backed_up = self.backups > 0,
+                // Not a reason to leave the change itself unsaved.
+                Err(e) => backup_problem = Some(e.to_string()),
+            }
         }
         write_atomic(&self.path, &bytes).map_err(io)?;
         Ok(Saved {
             stamp: stamp(&bytes),
+            salt: self.sealer.salt,
             backed_up,
+            backup_problem,
             at: util::now(),
         })
     }
@@ -306,6 +427,7 @@ impl OpenVault {
         Ok(OpenVault {
             vault,
             sealer,
+            previous: None,
             session: SessionKey::new(),
             path: Some(path.to_path_buf()),
             stamp: Some(stamp(&bytes)),
@@ -334,6 +456,7 @@ impl OpenVault {
         Ok(OpenVault {
             vault,
             sealer,
+            previous: None,
             session,
             path: Some(path.to_path_buf()),
             stamp: Some(stamp(&bytes)),
@@ -356,6 +479,7 @@ impl OpenVault {
                 salt,
                 key_file: false,
             },
+            previous: None,
             session,
             path: None,
             stamp: None,
@@ -397,7 +521,13 @@ impl OpenVault {
 
     pub fn saved(&mut self, done: &Saved) {
         self.stamp = Some(done.stamp.clone());
-        if done.backed_up || self.last_backup.is_none() {
+        if done.salt != self.sealer.salt {
+            // Written before the password was changed: the next save is the
+            // first one with the new keys, and takes a backup.
+            return;
+        }
+        self.previous = None;
+        if done.backup_problem.is_none() && (done.backed_up || self.last_backup.is_none()) {
             self.last_backup = Some(done.at);
         }
     }
@@ -418,12 +548,68 @@ impl OpenVault {
     pub fn read_disk_copy(&self) -> Result<Vault, OpenError> {
         let path = self.path.as_ref().ok_or(OpenError::Io("No file.".into()))?;
         let bytes = read_file(path).map_err(OpenError::Io)?;
-        let header = vaultfile::parse_header(&bytes)?;
-        if header.salt != self.sealer.salt {
-            return Err(OpenError::Vault(VaultError::WrongKey));
+        self.decode(&bytes).map_err(OpenError::Vault)
+    }
+
+    /// Decrypts another copy of this vault with the keys it is open with, or
+    /// with the ones it had until the password was changed a moment ago.
+    fn decode(&self, bytes: &[u8]) -> Result<Vault, VaultError> {
+        let header = vaultfile::parse_header(bytes)?;
+        if header.salt == self.sealer.salt {
+            return Ok(vaultfile::decode_with_keys(bytes, &self.sealer.keys, &self.session)?.0);
         }
-        let (vault, _) = vaultfile::decode_with_keys(&bytes, &self.sealer.keys, &self.session)?;
-        Ok(vault)
+        match &self.previous {
+            Some(old) if old.salt == header.salt => {
+                let (mut vault, _) = vaultfile::decode_with_keys(bytes, &old.keys, &self.session)?;
+                vaultfile::rekey_attachments(&mut vault, old, &self.sealer)?;
+                Ok(vault)
+            }
+            _ => Err(VaultError::WrongKey),
+        }
+    }
+
+    // ---- Changes that could not be saved ---------------------------------------------
+
+    /// Where changes of this vault wait that could not be saved to its file.
+    fn unsaved_path(&self, dir: &Path) -> Option<PathBuf> {
+        let key = file_key(self.path.as_ref()?);
+        Some(dir.join(format!("unsaved-{key}.kfv")))
+    }
+
+    /// Keeps `vault` (this one, with changes its file does not have) in the
+    /// folder `dir`, encrypted like the vault file and under the password the
+    /// vault file has. Changes that already wait there are merged in.
+    pub fn keep_unsaved(&self, dir: &Path, mut vault: Vault) -> Result<(), String> {
+        let path = self.unsaved_path(dir).ok_or("No file.")?;
+        if let Some(Ok(waiting)) = self.unsaved(dir) {
+            merge_newest(&mut vault, waiting);
+        }
+        let sealer = self.previous.as_ref().unwrap_or(&self.sealer);
+        if self.previous.is_some() {
+            vaultfile::rekey_attachments(&mut vault, &self.sealer, sealer)
+                .map_err(|e| e.to_string())?;
+        }
+        let bytes = vaultfile::encode(&vault, sealer).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        write_atomic(&path, &bytes).map_err(|e| e.to_string())
+    }
+
+    /// The changes [`OpenVault::keep_unsaved`] left for this vault, if any.
+    /// `Err` holds the file that is there but cannot be read.
+    pub fn unsaved(&self, dir: &Path) -> Option<Result<Vault, PathBuf>> {
+        let path = self.unsaved_path(dir)?;
+        if !path.exists() {
+            return None;
+        }
+        let read = read_file(&path).ok().and_then(|b| self.decode(&b).ok());
+        Some(read.ok_or(path))
+    }
+
+    /// The changes are in the vault file now, or the user does not want them.
+    pub fn drop_unsaved(&self, dir: &Path) {
+        if let Some(path) = self.unsaved_path(dir) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// Changes the master password, key file and/or KDF strength: new salt,
@@ -441,7 +627,8 @@ impl OpenVault {
     /// The next save takes a backup first.
     pub fn replace_sealer(&mut self, fresh: Sealer) -> Result<(), VaultError> {
         vaultfile::rekey_attachments(&mut self.vault, &self.sealer, &fresh)?;
-        self.sealer = fresh;
+        let old = std::mem::replace(&mut self.sealer, fresh);
+        self.previous.get_or_insert(old);
         self.last_backup = None;
         Ok(())
     }
@@ -476,7 +663,7 @@ impl Drop for OpenVault {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Item, Kind};
+    use crate::model::Kind;
     use crate::secret::Protected;
     use crate::vaultfile::tests::TEST_KDF;
 
@@ -651,6 +838,221 @@ mod tests {
         drop(v);
         let b = OpenVault::open(&backup_path(&path, 1), &mut creds("old"), false).unwrap();
         drop(b);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn login(v: &OpenVault, title: &str, password: &str, at: i64) -> Item {
+        let mut item = Item::new(Kind::Login, at);
+        item.title = title.into();
+        item.password = Protected::seal_str(&v.session, password);
+        item
+    }
+
+    /// Both copies changed the same login: the newer one wins, and the other
+    /// password can still be found in the history, whichever side it was on.
+    #[test]
+    fn merging_loses_no_password() {
+        let v = OpenVault::in_memory(|_| Vault::new("M", 1));
+        let base = login(&v, "Mail", "first", 10);
+        let mut mine = base.clone();
+        mine.set_password(&v.session, "mine", 20);
+        mine.modified = 20;
+        let mut theirs = base.clone();
+        theirs.set_password(&v.session, "theirs", 30);
+        theirs.modified = 30;
+        let passwords = |i: &Item| -> Vec<String> {
+            std::iter::once(&i.password)
+                .chain(i.history.iter().map(|h| &h.password))
+                .map(|p| p.open_str().to_string())
+                .collect()
+        };
+        for (a, b) in [(&mine, &theirs), (&theirs, &mine)] {
+            let mut x = Vault::new("M", 1);
+            x.items.push(a.clone());
+            let mut y = Vault::new("M", 1);
+            y.items.push(b.clone());
+            merge_newest(&mut x, y);
+            let found = passwords(&x.items[0]);
+            assert_eq!(found[0], "theirs");
+            assert_eq!(found.len(), 3, "{found:?}");
+            assert!(found.contains(&"mine".to_string()));
+            assert!(found.contains(&"first".to_string()));
+        }
+    }
+
+    /// Changes whose save failed wait in the settings folder, encrypted, and
+    /// come back at the next unlock, attachments included.
+    #[test]
+    fn changes_that_could_not_be_saved_are_kept() {
+        let dir = temp_dir("unsaved");
+        let data = dir.join("data");
+        let path = dir.join("v.kfv");
+        let mut v = OpenVault::create(&path, "V", &mut creds("pw"), TEST_KDF).unwrap();
+        let item = login(&v, "Mail", "old", 10);
+        let id = item.id;
+        v.vault.items.push(item);
+        v.save_now(2).unwrap();
+        assert!(v.unsaved(&data).is_none());
+
+        let session = v.session.clone();
+        let mail = v.vault.item_mut(id).unwrap();
+        mail.set_password(&session, "new", 20);
+        mail.modified = 20;
+        v.add_attachment(id, "a.txt", b"abc");
+        // The file can be read but not replaced.
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&path)
+                .unwrap()
+        };
+        assert!(matches!(v.save_now(2), Err(SaveError::Io(_))));
+        v.keep_unsaved(&data, v.vault.clone()).unwrap();
+        // More changes later are added to the ones that wait.
+        let mut more = v.vault.clone();
+        more.items = vec![login(&v, "Bank", "b", 30)];
+        v.keep_unsaved(&data, more).unwrap();
+        drop(held);
+        drop(v);
+        let kept = std::fs::read_dir(&data).unwrap().next().unwrap().unwrap();
+        let raw = std::fs::read(kept.path()).unwrap();
+        assert!(!raw.windows(4).any(|w| w == b"Mail"));
+
+        let mut v = OpenVault::open(&path, &mut creds("pw"), false).unwrap();
+        assert_eq!(
+            v.vault.item(id).unwrap().password.open_str().as_str(),
+            "old"
+        );
+        let theirs = v.unsaved(&data).unwrap().unwrap();
+        assert_eq!(newer_items(&v.vault, &theirs).len(), 2);
+        merge_newest(&mut v.vault, theirs);
+        v.save_now(2).unwrap();
+        v.drop_unsaved(&data);
+        assert!(v.unsaved(&data).is_none());
+        drop(v);
+        let v = OpenVault::open(&path, &mut creds("pw"), false).unwrap();
+        let mail = v.vault.item(id).unwrap();
+        assert_eq!(mail.password.open_str().as_str(), "new");
+        assert_eq!(
+            &v.read_attachment(&mail.attachments[0]).unwrap()[..],
+            b"abc"
+        );
+        assert_eq!(v.vault.items.len(), 2);
+        drop(v);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The password was changed but the file still has the old one: what is
+    /// kept opens with the password the file has, and so does a merge.
+    #[test]
+    fn a_password_change_that_was_not_saved_locks_nobody_out() {
+        let dir = temp_dir("unsavedpw");
+        let path = dir.join("v.kfv");
+        let mut v = OpenVault::create(&path, "V", &mut creds("old"), TEST_KDF).unwrap();
+        let mut item = login(&v, "Mail", "secret", 10);
+        item.attachments.push(vaultfile::seal_attachment(
+            &v.sealer.keys,
+            &v.sealer.salt,
+            "a",
+            b"abc",
+        ));
+        v.vault.items.push(item);
+        v.save_now(0).unwrap();
+        v.change_credentials(&mut creds("new"), TEST_KDF).unwrap();
+        v.vault.items[0].modified = 50;
+        v.vault.items[0].title = "Mail 2".into();
+        // Another device wrote the file meanwhile, with the old password.
+        let disk = v.read_disk_copy().unwrap();
+        assert_eq!(
+            &v.read_attachment(&disk.items[0].attachments[0]).unwrap()[..],
+            b"abc"
+        );
+        v.keep_unsaved(&dir, v.vault.clone()).unwrap();
+        drop(v);
+        let v = OpenVault::open(&path, &mut creds("old"), false).unwrap();
+        let theirs = v.unsaved(&dir).unwrap().unwrap();
+        assert_eq!(newer_items(&v.vault, &theirs), vec!["Mail 2".to_string()]);
+        assert_eq!(
+            &v.read_attachment(&theirs.items[0].attachments[0]).unwrap()[..],
+            b"abc"
+        );
+        drop(v);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A save that was under way when the password was changed is not taken
+    /// for the first one with the new password.
+    #[test]
+    fn a_backup_is_taken_before_the_first_save_with_a_new_password() {
+        let dir = temp_dir("rekeyrace");
+        let path = dir.join("v.kfv");
+        let mut v = OpenVault::create(&path, "V", &mut creds("old"), TEST_KDF).unwrap();
+        v.save_now(3).unwrap();
+        let running = v.save_job(3, util::now()).unwrap();
+        v.change_credentials(&mut creds("new"), TEST_KDF).unwrap();
+        let done = running.run().unwrap();
+        v.saved(&done);
+        let before = std::fs::read(&path).unwrap();
+        v.save_now(3).unwrap();
+        assert_eq!(std::fs::read(backup_path(&path, 1)).unwrap(), before);
+        drop(v);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_backup_that_cannot_be_made_does_not_stop_the_save() {
+        let dir = temp_dir("nobackup");
+        let path = dir.join("v.kfv");
+        let mut v = OpenVault::create(&path, "V", &mut creds("pw"), TEST_KDF).unwrap();
+        // A folder has the name the copy would get.
+        std::fs::create_dir_all(backup_path(&path, 0).join("x")).unwrap();
+        v.vault.items.push(Item::new(Kind::Note, 5));
+        let done = v.save_job(3, 9).unwrap().run().unwrap();
+        assert!(done.backup_problem.is_some() && !done.backed_up);
+        v.saved(&done);
+        assert_eq!(v.last_backup(), None, "tried again at the next save");
+        drop(v);
+        let v = OpenVault::open(&path, &mut creds("pw"), false).unwrap();
+        assert_eq!(v.vault.items.len(), 1);
+        drop(v);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_backup_replaces_a_damaged_vault_and_nothing_is_deleted() {
+        let dir = temp_dir("restore");
+        let path = dir.join("v.kfv");
+        let mut v = OpenVault::create(&path, "V", &mut creds("pw"), TEST_KDF).unwrap();
+        v.vault.items.push(Item::new(Kind::Note, 5));
+        v.save_now(3).unwrap();
+        v.last_backup = None;
+        v.vault.items.push(Item::new(Kind::Note, 6));
+        v.save_now(3).unwrap();
+        let list = list_backups(&path);
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|b| b.problem.is_none()));
+        assert!(
+            restore_backup(&path, &list[0].path, 77).is_err(),
+            "the vault is open"
+        );
+        drop(v);
+        std::fs::write(&path, b"overwritten by something").unwrap();
+        std::fs::write(backup_path(&path, 2), b"KFVAULT").unwrap();
+        let list = list_backups(&path);
+        let good = list.iter().find(|b| b.problem.is_none()).unwrap();
+        let bad = list.iter().find(|b| b.problem.is_some()).unwrap();
+        assert!(restore_backup(&path, &bad.path, 77).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"overwritten by something");
+        let kept = restore_backup(&path, &good.path, 77).unwrap().unwrap();
+        assert_eq!(std::fs::read(kept).unwrap(), b"overwritten by something");
+        assert!(good.path.exists());
+        let v = OpenVault::open(&path, &mut creds("pw"), false).unwrap();
+        assert_eq!(v.vault.items.len(), 1);
+        drop(v);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(restore_backup(&path, &good.path, 78), Ok(None));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

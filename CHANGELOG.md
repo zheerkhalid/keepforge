@@ -3,6 +3,26 @@
 All notable changes to KeepForge are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-23
+
+Vaults and encrypted files made with every earlier version open as they are, and the file format has not changed.
+
+### Added
+
+- **Restore a backup from the unlock screen.** KeepForge has always kept earlier versions of the vault next to it, but there was no way to go back to one inside the program. "Restore a backup…" lists them with their date and size, also when the vault file itself is damaged or gone. The present file is not deleted: it stays in the same folder under another name.
+- **Unsaved changes survive a lock.** When the vault locks or KeepForge closes while the vault file cannot be written (a USB stick was pulled out, the disk is full, another PC changed the file), your last changes used to be lost. The same happened to an edit that was still open when the idle lock came. Both are now kept on this PC, encrypted like the vault, and offered to you after you unlock.
+
+### Fixed
+
+- **Long text was cut when an item was edited.** Notes above 64 KB, and passwords, one-time-code secrets or fields above 4 KB (for example a private key brought in by an import), lost their end as soon as the item was edited and saved. They are kept whole now, and if something you paste is longer than its field, KeepForge says so.
+- **Merging lost a password** when two PCs had changed the same login: the older of the two was gone. It is now in the item's history.
+- After changing the master password, a save that ran into a conflict or an error could not be merged with the file on the disk any more.
+- When the backup before a save could not be made, the change itself was not saved either. It is saved now, and KeepForge tells you about the backup. The oldest backup is no longer removed before the new one exists.
+- A vault that grew above 1 GB with attachments was saved but could not be opened again. KeepForge now refuses to save it and says why.
+- **One damaged value in the settings file reset every setting.** What is still readable is kept, and a copy of the damaged file is saved beside it. Settings, key files and exports are written completely before they replace an older file.
+- The unlock screen kept saying that the vault could not be read after the drive or file was available again.
+- The closed window could stay on the screen as "Not responding" while the last save was finishing.
+
 ## [1.2.1] - 2026-12-19
 
 ### Changed

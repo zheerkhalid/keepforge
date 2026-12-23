@@ -48,6 +48,11 @@ pub fn initial_screen(view: &str, sh: &mut Shared) -> Screen {
     match view {
         "welcome" => return Screen::Welcome(WelcomeState::default()),
         "unlock" => return Screen::Unlock(Box::new(UnlockState::demo("Personal"))),
+        "backups" => {
+            let mut u = UnlockState::demo("Personal");
+            u.show_backups(sh);
+            return Screen::Unlock(Box::new(u));
+        }
         "create" => {
             let mut c = CreateState::new(sh, false);
             c.password.set("stoop-unrated-blizzard-ferret");
@@ -144,6 +149,14 @@ pub fn initial_screen(view: &str, sh: &mut Shared) -> Screen {
         "dialog-password" => {
             main.nav = Nav::Settings;
             main.dialog = Some(super::dialogs::Dialog::change_password(main.v.sealer.kdf));
+        }
+        "dialog-unsaved" => {
+            let mut theirs = main.v.vault.clone();
+            for i in theirs.items.iter_mut().take(2) {
+                i.modified += 1;
+            }
+            let titles = crate::store::newer_items(&main.v.vault, &theirs);
+            main.dialog = Some(super::dialogs::Dialog::Unsaved(Box::new(theirs), titles));
         }
         "authenticator" => main.nav = Nav::Authenticator,
         "settings" => main.nav = Nav::Settings,

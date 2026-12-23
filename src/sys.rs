@@ -154,6 +154,23 @@ pub fn app_mutex(name: &str) -> Option<AppMutex> {
         .map(AppMutex)
 }
 
+/// Waits up to `ms` milliseconds and handles this thread's window messages
+/// meanwhile, so that Windows does not take a closing window for a hanging one.
+pub fn pump_messages(ms: u32) {
+    // SAFETY: only messages of the calling thread are handled.
+    unsafe {
+        MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        let mut msg = MSG::default();
+        for _ in 0..1000 {
+            if !PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 /// A plain message box, for errors before the window exists.
 pub fn message_box(title: &str, text: &str) {
     let (title, text) = (HSTRING::from(title), HSTRING::from(text));

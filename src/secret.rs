@@ -49,6 +49,8 @@ pub fn secret_string(text: &str) -> SecretString {
 pub struct SecretInput {
     buf: String,
     cap: usize,
+    /// Something typed or pasted did not fit any more.
+    cut: bool,
 }
 
 impl SecretInput {
@@ -64,7 +66,21 @@ impl SecretInput {
         SecretInput {
             buf: String::with_capacity(cap),
             cap,
+            cut: false,
         }
+    }
+
+    /// A buffer that holds all of `text`, however long it is, and has room
+    /// for at least `room` more bytes.
+    pub fn fitting(text: &str, room: usize) -> Self {
+        let mut s = Self::with_capacity(text.len() + room);
+        s.set(text);
+        s
+    }
+
+    /// Whether the last thing typed or pasted was longer than the field.
+    pub fn was_cut(&self) -> bool {
+        self.cut
     }
 
     pub fn with_text(text: &str) -> Self {
@@ -89,6 +105,7 @@ impl SecretInput {
 
     /// Wipes the content but keeps the buffer.
     pub fn wipe(&mut self) {
+        self.cut = false;
         // Zeroizes the whole capacity, then sets the length to zero.
         self.buf.zeroize();
     }
@@ -105,6 +122,7 @@ impl SecretInput {
             end -= 1;
         }
         let part = &text[..end];
+        self.cut = part.len() < text.len();
         self.buf.insert_str(byte_index, part);
         part.chars().count()
     }
@@ -139,6 +157,7 @@ impl eframe::egui::TextBuffer for SecretInput {
     fn delete_char_range(&mut self, char_range: std::ops::Range<usize>) {
         let start = self.byte_index_from_char_index(char_range.start);
         let end = self.byte_index_from_char_index(char_range.end);
+        self.cut = false;
         self.buf.drain(start..end);
     }
 
@@ -566,5 +585,19 @@ mod tests {
         }
         assert_eq!(b.len(), 4000);
         assert_eq!(&b.as_slice()[4..8], &1u32.to_le_bytes());
+    }
+
+    #[test]
+    fn long_text_is_kept_whole_and_a_cut_is_noticed() {
+        let long = "0123456789".repeat(2000);
+        let mut s = SecretInput::fitting(&long, 100);
+        assert_eq!(s.as_str(), long);
+        assert!(!s.was_cut());
+        s.insert_text(&"x".repeat(100), 0);
+        assert!(!s.was_cut());
+        s.insert_text("yz", 0);
+        assert!(s.was_cut());
+        s.delete_char_range(0..5);
+        assert!(!s.was_cut());
     }
 }

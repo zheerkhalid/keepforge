@@ -15,7 +15,7 @@ The file formats are described byte for byte in [FORMAT.md](FORMAT.md).
 | The vault file is stolen, lost with a laptop or USB stick, or copied from a backup | The file is encrypted with XChaCha20-Poly1305 under a key stretched from your master password with Argon2id (256 MiB, 3 passes, 4 lanes by default). Every guess costs the attacker that much work. How long the vault holds depends on the strength of the master password |
 | The vault sits in a cloud-synced folder and the provider, or someone who breaks into the account, gets it | Same as above. Names, titles, user names and attachments are all inside the encrypted part; the plaintext header holds only format numbers, KDF settings, a salt and a nonce |
 | Someone changes the file (bit rot, a bad sync, a deliberate edit, swapping in parts of an older copy) | The header carries a MAC and is bound to the content as associated data; the content and every attachment are authenticated. Any change is detected at unlock and the vault is not opened. Rolling backups sit next to the vault |
-| Two devices change the vault through a synced folder | KeepForge notices that the file on disk is no longer the one it opened and offers to merge (newest version of each item wins), reload or overwrite, instead of overwriting blindly |
+| Two devices change the vault through a synced folder | KeepForge notices that the file on disk is no longer the one it opened and offers to merge (newest version of each item wins; a password that loses goes into the item's history), reload or overwrite, instead of overwriting blindly |
 | Someone looks over your shoulder | Secrets are masked until you reveal them and hide again after a short time. The lock screen shows only the vault's name |
 | Screenshots, screen recording, screen sharing | The window asks Windows to leave it out of captures (setting, on by default; Windows 10 2004 or later for full exclusion). A camera pointed at the screen is not stopped |
 | Clipboard history and cloud clipboard | Copied secrets carry the markers that keep them out of Windows clipboard history and cloud sync, and are cleared after 20 seconds (setting) if the clipboard still holds them, and on lock and exit |
@@ -61,7 +61,14 @@ The file formats are described byte for byte in [FORMAT.md](FORMAT.md).
   any memory is allocated.
 - **Saving.** Write to a temporary file in the same folder, flush to disk,
   rename over the vault. A backup of the previous file is taken on the
-  first save after unlocking and then at most once an hour.
+  first save after unlocking and then at most once an hour. The unlock screen
+  can put a backup back in the vault's place; the replaced file is kept.
+- **Changes that could not be saved.** When the vault locks while its file
+  cannot be written, or while an edit is still open, the vault with these
+  changes is written to `unsaved-<hash>.kfv` in KeepForge's settings folder.
+  It is an ordinary vault file, encrypted with the same keys and password as
+  the vault itself. It is deleted once its changes are saved in the vault or
+  you throw them away.
 - **One window per vault.** A named mutex stops a second KeepForge from
   opening the same file on the same PC.
 

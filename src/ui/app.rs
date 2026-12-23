@@ -435,6 +435,7 @@ impl App {
                 self.sh.lock_note = None;
                 let mut main = Main::new(vault, kdf_secs);
                 main.purge_old_trash(ctx, &mut self.sh);
+                main.offer_unsaved(&mut self.sh);
                 if fresh {
                     main.offer_emergency_sheet();
                 }
@@ -453,6 +454,17 @@ impl App {
                             // the content of the vault is hidden meanwhile.
                             m.lock_after_save(close);
                             return;
+                        }
+                        if m.wants_last_save() {
+                            m.request_save(ctx, &mut self.sh, false);
+                            m.lock_after_save(close);
+                            return;
+                        }
+                        if let Some(note) = m.keep_unsaved(&self.sh) {
+                            self.sh.lock_note = Some(match self.sh.lock_note.take() {
+                                Some(why) => format!("{why} {note}"),
+                                None => note,
+                            });
                         }
                         (m.v.path.clone(), m.v.vault.name.clone())
                     }
@@ -865,14 +877,23 @@ impl eframe::App for App {
         // Let a save that is under way finish (at most a few seconds).
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         while matches!(&self.screen, Screen::Main(m) if m.saving_in_flight()) {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.rx.recv_timeout(left) {
-                Ok(msg) => {
-                    if let Screen::Main(m) = &mut self.screen {
-                        m.save_finished_on_exit(msg);
-                    }
+            if Instant::now() > deadline {
+                break;
+            }
+            // The closed window must not be shown as "Not responding".
+            crate::sys::pump_messages(20);
+            while let Ok(msg) = self.rx.try_recv() {
+                if let Screen::Main(m) = &mut self.screen {
+                    m.save_finished_on_exit(msg);
                 }
-                Err(_) => break,
+            }
+        }
+        // What is still not in the vault file is kept for the next unlock.
+        if let Screen::Main(m) = &mut self.screen {
+            if let Some(note) = m.keep_unsaved(&self.sh) {
+                if note.contains("failed") {
+                    crate::sys::message_box("KeepForge", &note);
+                }
             }
         }
         // Clear our secret from the clipboard, then drop the vault.
@@ -887,8 +908,6 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
-    use super::idle_note;
-
     #[test]
     fn the_lock_note_names_the_idle_time() {
         assert_eq!(idle_note(30), "Locked after 30 seconds without activity.");
@@ -897,5 +916,214 @@ mod tests {
         assert_eq!(idle_note(3600), "Locked after 60 minutes without activity.");
         assert_eq!(idle_note(7200), "Locked after 2 hours without activity.");
         assert_eq!(idle_note(86_400), "Locked after 24 hours without activity.");
+    }
+
+    use super::*;
+    use crate::model::{Item, Kind};
+    use crate::secret::Protected;
+    use crate::store::{backup_path, OpenVault};
+    use crate::vaultfile::{Credentials, KdfParams};
+
+    /// An `App` without a window, on a new vault in a temp folder.
+    fn app(dir: &std::path::Path) -> (App, egui::Context, PathBuf) {
+        let path = dir.join("v.kfv");
+        let mut creds = Credentials::password_only("pw");
+        let vault = if path.exists() {
+            OpenVault::open(&path, &mut creds, false)
+        } else {
+            OpenVault::create(&path, "V", &mut creds, KdfParams::FLOOR)
+        }
+        .unwrap();
+        let (tx, rx) = channel();
+        let (_, sys_rx) = channel();
+        let mut app = App {
+            sh: Shared {
+                settings: Settings::default(),
+                saved_settings: Settings::default(),
+                data_dir: dir.join("data"),
+                demo: false,
+                shot: true,
+                tx,
+                toasts: Vec::new(),
+                clip: None,
+                clock: Instant::now(),
+                hwnd: 0,
+                steps: Vec::new(),
+                strict: true,
+                calibration: None,
+                calibrating: false,
+                about_open: false,
+                now: crate::util::now(),
+                sys: None,
+                capture_applied: None,
+                idle_lock_secs: None,
+                lock_note: None,
+            },
+            screen: Screen::Welcome(WelcomeState::default()),
+            rx,
+            sys_rx,
+            logo: None,
+            shot: None,
+            frames: 0,
+            start_marker: None,
+            was_minimized: false,
+            title_locked: None,
+            start_minimised: false,
+        };
+        let ctx = egui::Context::default();
+        let opened = Opened {
+            vault,
+            kdf_secs: None,
+            then_import: false,
+            fresh: false,
+        };
+        app.go(&ctx, Go::Opened(Box::new(opened)));
+        (app, ctx, path)
+    }
+
+    fn main(app: &mut App) -> &mut Main {
+        match &mut app.screen {
+            Screen::Main(m) => m,
+            _ => panic!("the vault is not open"),
+        }
+    }
+
+    /// Handles messages until the vault is locked.
+    fn until_locked(app: &mut App, ctx: &egui::Context) {
+        let start = Instant::now();
+        while matches!(app.screen, Screen::Main(_)) {
+            assert!(start.elapsed().as_secs() < 60, "it never locked");
+            app.drain_messages(ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// The vault file cannot be written when the vault locks (a drive that
+    /// is full or gone): the change is there again after the next unlock.
+    #[test]
+    fn a_change_whose_save_fails_survives_the_lock() {
+        let dir = crate::util::unique_temp_dir("locksave");
+        let (mut a, ctx, path) = app(&dir);
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&path)
+                .unwrap()
+        };
+        let m = main(&mut a);
+        let mut item = Item::new(Kind::Login, crate::util::now());
+        item.title = "New login".into();
+        item.password = Protected::seal_str(&m.v.session, "s3cret");
+        m.v.vault.items.push(item);
+        let mut sh_now = std::mem::replace(&mut a.screen, Screen::Welcome(Default::default()));
+        if let Screen::Main(m) = &mut sh_now {
+            m.changed(&ctx, &mut a.sh);
+        }
+        a.screen = sh_now;
+        a.go(&ctx, Go::Lock);
+        until_locked(&mut a, &ctx);
+        assert!(a
+            .sh
+            .lock_note
+            .as_ref()
+            .unwrap()
+            .contains("could not be saved"));
+        drop(held);
+        drop(a);
+
+        let (mut a, _, path) = app(&dir);
+        let m = main(&mut a);
+        assert!(m.v.vault.items.is_empty());
+        let Some(super::super::dialogs::Dialog::Unsaved(theirs, titles)) = m.dialog.take() else {
+            panic!("nothing was offered");
+        };
+        assert_eq!(titles, vec!["New login".to_string()]);
+        assert_eq!(theirs.items[0].password.open_str().as_str(), "s3cret");
+        assert!(!backup_path(&path, 9).exists());
+        drop(a);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The idle lock comes while an item is being edited.
+    #[test]
+    fn an_open_edit_survives_the_lock() {
+        let dir = crate::util::unique_temp_dir("lockedit");
+        let (mut a, ctx, _) = app(&dir);
+        let mut form = super::super::edit::EditForm::blank(Kind::Login, &a.sh);
+        assert!(!form.changed());
+        form.title = "Half done".into();
+        form.password.set("typed already");
+        assert!(form.changed());
+        main(&mut a).edit = Some(Box::new(form));
+        a.go(&ctx, Go::Lock);
+        until_locked(&mut a, &ctx);
+        assert!(a
+            .sh
+            .lock_note
+            .as_ref()
+            .unwrap()
+            .starts_with("An edit was still open. It is kept"));
+        drop(a);
+        let (mut a, ctx, _) = app(&dir);
+        let m = main(&mut a);
+        let Some(super::super::dialogs::Dialog::Unsaved(theirs, titles)) = m.dialog.take() else {
+            panic!("nothing was offered");
+        };
+        assert_eq!(titles, vec!["Half done".to_string()]);
+        assert_eq!(
+            theirs.items[0].password.open_str().as_str(),
+            "typed already"
+        );
+        // Opened and not touched: nothing is kept for that.
+        m.v.drop_unsaved(&dir.join("data"));
+        let id = {
+            let item = Item::new(Kind::Note, 1);
+            let id = item.id;
+            m.v.vault.items.push(item);
+            id
+        };
+        let item = main(&mut a).v.vault.item(id).unwrap().clone();
+        let vault = crate::model::Vault::default();
+        let form = super::super::edit::EditForm::from_item(&item, &vault, &a.sh);
+        main(&mut a).edit = Some(Box::new(form));
+        a.go(&ctx, Go::Lock);
+        until_locked(&mut a, &ctx);
+        assert_eq!(a.sh.lock_note, None);
+        drop(a);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Notes and fields longer than the usual room (imported, or written by
+    /// another program) come out of the form exactly as they went in.
+    #[test]
+    fn editing_an_item_with_very_long_text_cuts_nothing() {
+        let dir = crate::util::unique_temp_dir("longnote");
+        let (mut a, _, _) = app(&dir);
+        let note = "A line of a long note.\n".repeat(6000);
+        let key = "0123456789abcdef".repeat(1000);
+        let session = main(&mut a).v.session.clone();
+        let mut item = Item::new(Kind::Login, 1);
+        item.title = "Long".into();
+        item.notes = Protected::seal_str(&session, &note);
+        item.password = Protected::seal_str(&session, &key);
+        item.fields
+            .push(crate::model::CustomField::hidden(&session, "Key", &key));
+        let mut vault = crate::model::Vault::new("V", 1);
+        let id = item.id;
+        vault.items.push(item);
+        let mut form =
+            super::super::edit::EditForm::from_item(vault.item(id).unwrap(), &vault, &a.sh);
+        form.title = "Long 2".into();
+        form.apply(&mut vault, &session, None, 5);
+        let item = vault.item(id).unwrap();
+        assert_eq!(item.title, "Long 2");
+        assert_eq!(item.notes.open_str().as_str(), note);
+        assert_eq!(item.password.open_str().as_str(), key);
+        assert_eq!(item.fields[0].text().as_str(), key);
+        assert!(item.history.is_empty());
+        drop(a);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -94,6 +94,9 @@ pub enum Dialog {
         name: String,
     },
     Conflict,
+    /// Changes kept from last time (see `Main::keep_unsaved`) and the titles
+    /// of the items they are in.
+    Unsaved(Box<crate::model::Vault>, Vec<String>),
     AutoType {
         target: isize,
         title: String,
@@ -390,7 +393,7 @@ impl Main {
         } else {
             crate::export::to_csv(&self.v.vault)
         };
-        match std::fs::write(&path, data.as_slice()) {
+        match crate::store::write_atomic(&path, data.as_slice()) {
             Ok(()) => sh.toast(
                 "Exported. That file is NOT encrypted: delete it as soon as you are done with it.",
                 true,
@@ -544,6 +547,36 @@ impl Main {
                         }
                     });
                 }
+                Dialog::Unsaved(theirs, titles) => {
+                    ui.set_width(520.0);
+                    title(ui, "Changes from last time were not saved");
+                    para(ui, "When this vault was locked, KeepForge could not write your last changes to the vault file, or an edit was still open. They were kept, encrypted, on this PC:");
+                    ui.add_space(4.0);
+                    for t in titles.iter().take(6) {
+                        widgets::line_label(ui, &format!("•  {t}"), semibold(14.0), p.text);
+                    }
+                    if titles.len() > 6 {
+                        widgets::note(ui, &format!("and {} more", titles.len() - 6));
+                    }
+                    ui.add_space(12.0);
+                    button_row(ui, |ui| {
+                        if widgets::primary_button(ui, "Put them into the vault", true).clicked() {
+                            let theirs = std::mem::take(&mut **theirs);
+                            crate::store::merge_newest(&mut self.v.vault, theirs);
+                            self.unsaved_taken = true;
+                            sh.toast("Your changes are in the vault again.", false);
+                            self.changed(ui.ctx(), sh);
+                            close = true;
+                        }
+                        if widgets::ghost_button(ui, "Throw them away").clicked() {
+                            if !sh.demo {
+                                self.v.drop_unsaved(&sh.data_dir);
+                            }
+                            close = true;
+                        }
+                    });
+                    widgets::note(ui, "A password they replace stays in the item's history.");
+                }
                 Dialog::Conflict => {
                     ui.set_width(540.0);
                     title(ui, "The vault file changed on disk");
@@ -571,10 +604,12 @@ impl Main {
                             Err(e) => sh.toast(e.to_string(), true),
                         }
                     }
-                    widgets::note(ui, "Keeps every item from both; where both changed the same item, the newer one wins.");
+                    widgets::note(ui, "Keeps every item from both; where both changed the same item, the newer one wins and the other password goes into its history.");
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if widgets::ghost_button(ui, "Reload from disk").clicked() {
+                            // Said and meant: nothing is kept for later.
+                            self.save_error = None;
                             go = Some(Go::Lock);
                             close = true;
                         }
@@ -855,7 +890,7 @@ impl Main {
                                 let key = match (choice, key_path) {
                                     (KeyFileChoice::New, Some(path)) => {
                                         let text = vaultfile::new_key_file();
-                                        match std::fs::write(&path, text.as_bytes()) {
+                                        match crate::store::write_atomic(&path, text.as_bytes()) {
                                             Ok(()) => Ok(Some(vaultfile::key_file_digest(text.as_bytes()))),
                                             Err(e) => Err(format!("Could not write the key file: {e}")),
                                         }

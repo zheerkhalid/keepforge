@@ -46,6 +46,8 @@ pub struct EditForm {
     phrase_opts: PhraseOptions,
     candidate: SecretInput,
     error: Option<String>,
+    /// [`EditForm::fingerprint`] of the form as it was opened.
+    opened_as: u64,
 }
 
 const NOTES_CAPACITY: usize = 64 * 1024;
@@ -91,7 +93,124 @@ impl EditForm {
             phrase_opts: sh.settings.phrase.clone(),
             candidate: SecretInput::new(),
             error: None,
+            opened_as: 0,
         }
+        .opened()
+    }
+
+    /// Remembers the present content as "nothing changed yet".
+    fn opened(mut self) -> EditForm {
+        self.opened_as = self.fingerprint();
+        self
+    }
+
+    /// A number that changes with anything the user can enter.
+    fn fingerprint(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        (&self.title, &self.username, &self.urls, &self.folder).hash(&mut h);
+        (&self.tags, self.favourite, &self.autotype, &self.expires).hash(&mut h);
+        for s in [&self.password, &self.totp, &self.notes, &self.recovery] {
+            s.as_str().hash(&mut h);
+        }
+        for f in &self.fields {
+            (&f.label, f.hidden, f.value.as_str()).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Whether the user entered something that is not saved yet.
+    pub fn changed(&self) -> bool {
+        self.fingerprint() != self.opened_as
+    }
+
+    /// A field in which the last thing typed or pasted did not fit.
+    fn was_cut(&self) -> bool {
+        [&self.password, &self.totp, &self.notes, &self.recovery]
+            .into_iter()
+            .chain(self.fields.iter().map(|f| &f.value))
+            .any(SecretInput::was_cut)
+    }
+
+    /// Writes the form into `vault`: a new item, or the one it was opened
+    /// from. Returns the item's id.
+    pub fn apply(
+        &self,
+        vault: &mut Vault,
+        session: &std::sync::Arc<crate::secret::SessionKey>,
+        expires: Option<i64>,
+        now: i64,
+    ) -> Id {
+        let form = self;
+        let folder = vault.folder_id(&form.folder);
+        let known = form.id.filter(|id| vault.item(*id).is_some());
+        let id = known.unwrap_or_else(|| {
+            let mut item = Item {
+                fields: Vec::new(),
+                ..Item::new(form.kind, now)
+            };
+            if let Some(id) = form.id {
+                item.id = id;
+            }
+            let id = item.id;
+            vault.items.push(item);
+            id
+        });
+        let item = vault.item_mut(id).expect("it is there");
+        item.title = form.title.trim().to_string();
+        item.username = form.username.trim().to_string();
+        item.set_password(session, form.password.as_str(), now);
+        item.urls = form
+            .urls
+            .iter()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+        item.totp = Protected::seal_str(session, form.totp.as_str().trim());
+        item.notes = Protected::seal_str(session, form.notes.as_str());
+        item.folder = folder;
+        item.tags = form
+            .tags
+            .split(',')
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        item.favourite = form.favourite;
+        item.fields = form
+            .fields
+            .iter()
+            .filter(|f| !f.label.trim().is_empty() || !f.value.is_empty())
+            .map(|f| {
+                let label = if f.label.trim().is_empty() {
+                    "Field"
+                } else {
+                    f.label.trim()
+                };
+                if f.hidden {
+                    CustomField::hidden(session, label, f.value.as_str())
+                } else {
+                    CustomField::plain(label, f.value.as_str())
+                }
+            })
+            .collect();
+        item.autotype = form.autotype.trim().to_string();
+        item.expires = expires;
+        item.recovery_codes = form
+            .recovery
+            .as_str()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|code| {
+                let sealed = Protected::seal_str(session, code);
+                RecoveryCode {
+                    used: form.used_codes.iter().any(|u| u.same_secret(&sealed)),
+                    code: sealed,
+                }
+            })
+            .collect();
+        item.modified = now;
+        id
     }
 
     pub fn from_item(item: &Item, vault: &Vault, sh: &Shared) -> EditForm {
@@ -99,13 +218,13 @@ impl EditForm {
         form.id = Some(item.id);
         form.title = item.title.clone();
         form.username = item.username.clone();
-        form.password.set(&item.password.open_str());
+        form.password = SecretInput::fitting(&item.password.open_str(), SecretInput::CAPACITY);
         form.urls = item.urls.clone();
         if form.urls.is_empty() && item.kind.has_urls() {
             form.urls.push(String::new());
         }
-        form.totp.set(&item.totp.open_str());
-        form.notes.set(&item.notes.open_str());
+        form.totp = SecretInput::fitting(&item.totp.open_str(), SecretInput::CAPACITY);
+        form.notes = SecretInput::fitting(&item.notes.open_str(), NOTES_CAPACITY);
         form.folder = vault.folder_name(item.folder).unwrap_or("").to_string();
         form.tags = item.tags.join(", ");
         form.favourite = item.favourite;
@@ -115,7 +234,7 @@ impl EditForm {
             .map(|f| FieldForm {
                 label: f.label.clone(),
                 hidden: f.hidden,
-                value: SecretInput::with_text(&f.text()),
+                value: SecretInput::fitting(&f.text(), SecretInput::CAPACITY),
                 show: false,
             })
             .collect();
@@ -134,8 +253,8 @@ impl EditForm {
                 form.used_codes.push(c.code.clone());
             }
         }
-        form.recovery.set(&codes);
-        form
+        form.recovery = SecretInput::fitting(&codes, 8 * 1024);
+        form.opened()
     }
 
     /// Opens the generator with a first suggestion.
@@ -229,6 +348,21 @@ pub(super) fn generator_options(
 }
 
 impl Main {
+    /// The vault with the open form in it, when something was entered there
+    /// that is not saved. For a lock that comes in the middle of an edit.
+    pub(super) fn with_open_edit(&self, now: i64) -> Option<Vault> {
+        let form = self.edit.as_ref().filter(|f| f.changed())?;
+        let mut vault = self.v.vault.clone();
+        let old = form.id.and_then(|id| vault.item(id)).map(|i| i.modified);
+        let now = old.map_or(now, |m| now.max(m + 1));
+        let expires = crate::util::parse_iso_date(&form.expires);
+        let id = form.apply(&mut vault, &self.v.session, expires, now);
+        if let Some(item) = vault.item_mut(id).filter(|i| i.title.is_empty()) {
+            item.title = "Unfinished item".into();
+        }
+        Some(vault)
+    }
+
     pub(super) fn edit_ui(&mut self, ui: &mut Ui, sh: &mut Shared) {
         let p = pal(ui);
         let ctx = ui.ctx().clone();
@@ -270,6 +404,14 @@ impl Main {
         }
         if let Some(e) = &form.error {
             widgets::banner(ui, Icon::ERROR, p.danger, e);
+        }
+        if form.was_cut() {
+            widgets::banner(
+                ui,
+                Icon::WARNING,
+                p.danger,
+                "What you just entered is too long for its field, so its end was left out. Store long text or keys as an attachment instead.",
+            );
         }
         ui.add_space(4.0);
         egui::ScrollArea::vertical()
@@ -580,77 +722,7 @@ impl Main {
             (None, Ok(x)) => x,
         };
         let Some(form) = self.edit.take() else { return };
-        let session = self.v.session.clone();
-        let now = sh.now;
-        let folder = self.v.vault.folder_id(&form.folder);
-        let id = match form.id {
-            Some(id) => id,
-            None => {
-                let item = Item {
-                    fields: Vec::new(),
-                    ..Item::new(form.kind, now)
-                };
-                let id = item.id;
-                self.v.vault.items.push(item);
-                id
-            }
-        };
-        let Some(item) = self.v.vault.item_mut(id) else {
-            return;
-        };
-        item.title = form.title.trim().to_string();
-        item.username = form.username.trim().to_string();
-        item.set_password(&session, form.password.as_str(), now);
-        item.urls = form
-            .urls
-            .iter()
-            .map(|u| u.trim().to_string())
-            .filter(|u| !u.is_empty())
-            .collect();
-        item.totp = Protected::seal_str(&session, form.totp.as_str().trim());
-        item.notes = Protected::seal_str(&session, form.notes.as_str());
-        item.folder = folder;
-        item.tags = form
-            .tags
-            .split(',')
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .collect();
-        item.favourite = form.favourite;
-        item.fields = form
-            .fields
-            .iter()
-            .filter(|f| !f.label.trim().is_empty() || !f.value.is_empty())
-            .map(|f| {
-                let label = if f.label.trim().is_empty() {
-                    "Field"
-                } else {
-                    f.label.trim()
-                };
-                if f.hidden {
-                    CustomField::hidden(&session, label, f.value.as_str())
-                } else {
-                    CustomField::plain(label, f.value.as_str())
-                }
-            })
-            .collect();
-        item.autotype = form.autotype.trim().to_string();
-        item.expires = expires;
-        item.recovery_codes = form
-            .recovery
-            .as_str()
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(|code| {
-                let sealed = Protected::seal_str(&session, code);
-                RecoveryCode {
-                    used: form.used_codes.iter().any(|u| u.same_secret(&sealed)),
-                    code: sealed,
-                }
-            })
-            .collect();
-        item.modified = now;
+        let id = form.apply(&mut self.v.vault, &self.v.session, expires, sh.now);
         drop(form);
         self.selected = Some(id);
         self.reveal.clear();

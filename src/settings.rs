@@ -137,12 +137,23 @@ pub const RECENT_LIMIT: usize = 8;
 
 impl Settings {
     pub fn load(dir: &Path) -> Settings {
-        let text = std::fs::read_to_string(dir.join("settings.json")).unwrap_or_default();
-        let mut s: Settings = serde_json::from_str(&text).unwrap_or_default();
+        let bytes = read_patiently(&dir.join("settings.json")).unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.trim_start_matches('\u{feff}');
+        let mut s: Settings = if text.is_empty() {
+            Settings::default()
+        } else {
+            serde_json::from_str(text).unwrap_or_else(|_| {
+                // Damaged, or edited by hand with a slip: keep a copy, and
+                // every setting in it that can still be read.
+                let _ = std::fs::write(dir.join("settings.json.damaged"), &bytes);
+                Settings::salvage(text)
+            })
+        };
         // Before 1.2 the email lookup (XposedOrNot) had a "don't ask again"
         // switch instead of its own on/off setting: keep it on for those
         // who had already said yes to it.
-        let older = serde_json::from_str::<serde_json::Value>(&text)
+        let older = serde_json::from_str::<serde_json::Value>(text)
             .map(|v| v.get("exposure_sources").is_none())
             .unwrap_or(false);
         if older && s.email_lookup_ack {
@@ -152,10 +163,28 @@ impl Settings {
         s
     }
 
+    /// The settings that are readable one by one; defaults for the rest.
+    fn salvage(text: &str) -> Settings {
+        let defaults = Settings::default();
+        let (Ok(serde_json::Value::Object(found)), Ok(mut good)) =
+            (serde_json::from_str(text), serde_json::to_value(&defaults))
+        else {
+            return defaults;
+        };
+        for (key, value) in found {
+            let mut with = good.clone();
+            with[key.as_str()] = value;
+            if serde_json::from_value::<Settings>(with.clone()).is_ok() {
+                good = with;
+            }
+        }
+        serde_json::from_value(good).unwrap_or(defaults)
+    }
+
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("Could not save settings: {e}"))?;
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("settings.json"), json)
+        crate::store::write_atomic(&dir.join("settings.json"), json.as_bytes())
             .map_err(|e| format!("Could not save settings: {e}"))
     }
 
@@ -225,6 +254,22 @@ impl Settings {
 
     pub fn forget(&mut self, path: &str) {
         self.recent.retain(|r| !r.path.eq_ignore_ascii_case(path));
+    }
+}
+
+/// Reads a file that another program (a backup, a virus scanner) may have
+/// open for a moment.
+fn read_patiently(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut tries = 0;
+    loop {
+        match std::fs::read(path) {
+            // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+            Err(e) if tries < 20 && matches!(e.raw_os_error(), Some(32 | 33)) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            other => return other,
+        }
     }
 }
 
@@ -311,6 +356,19 @@ mod tests {
         assert!(!s.source_on("xposedornot"));
         std::fs::write(dir.join("settings.json"), "{{{").unwrap();
         assert_eq!(Settings::load(&dir), Settings::default());
+        assert_eq!(
+            std::fs::read(dir.join("settings.json.damaged")).unwrap(),
+            b"{{{"
+        );
+        // One unreadable value does not cost the others.
+        std::fs::write(
+            dir.join("settings.json"),
+            "\u{feff}{\"theme\":\"Blue\",\"backups\":7,\"tray_icon\":\"yes\",\"trash_days\":30}",
+        )
+        .unwrap();
+        let loaded = Settings::load(&dir);
+        assert_eq!((loaded.backups, loaded.trash_days), (7, 30));
+        assert_eq!(loaded.theme, ThemeChoice::Dark);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

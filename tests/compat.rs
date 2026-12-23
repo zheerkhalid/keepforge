@@ -105,3 +105,84 @@ fn a_vault_written_by_1_0_1_opens_saves_and_reopens() {
     v.lock();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `fixtures/v1.2.1/`: a vault with a key file, attachments, a long note and a
+/// saved service key, and two `.kfx` files, all written by the 1.2.1 code.
+#[test]
+fn files_written_by_1_2_1_open_unchanged() {
+    use keepforge::kfx::{self, Content};
+    use keepforge::secret::secret_string;
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1.2.1");
+    let password = "fixture-password-for-tests-1.2.1";
+    let dir = keepforge::util::unique_temp_dir("compat121");
+    let path = dir.join("old.kfv");
+    let written = std::fs::read(from.join("vault.kfv")).unwrap();
+    std::fs::write(&path, &written).unwrap();
+    assert!(vaultfile::parse_header(&written).unwrap().needs_key_file());
+
+    // Without the key file, or with a wrong one, it stays closed.
+    let open = |key: Option<&[u8]>, password: &str| {
+        let mut creds = Credentials::password_only(password);
+        creds.key_file = key.map(vaultfile::key_file_digest);
+        OpenVault::open(&path, &mut creds, false)
+    };
+    let key = std::fs::read(from.join("vault.kfkey")).unwrap();
+    assert!(matches!(
+        open(None, password).err(),
+        Some(OpenError::Vault(VaultError::KeyFileNeeded))
+    ));
+    for (k, p) in [(&b"other"[..], password), (&key[..], "not it")] {
+        assert!(matches!(
+            open(Some(k), p).err(),
+            Some(OpenError::Vault(VaultError::WrongKey))
+        ));
+    }
+    let v = open(Some(&key), password).unwrap();
+    assert_eq!(v.vault.items.len(), 22);
+    let note = v
+        .vault
+        .items
+        .iter()
+        .find(|i| i.title == "Long note")
+        .unwrap();
+    assert_eq!(
+        note.notes.open_str().as_str(),
+        "A line of the long note.\n".repeat(4000)
+    );
+    assert_eq!(
+        note.field("Key").unwrap().text().as_str(),
+        "0123456789abcdef".repeat(400)
+    );
+    assert_eq!(
+        &v.read_attachment(&note.attachments[0]).unwrap()[..],
+        b"attached by 1.2.1"
+    );
+    assert!(v.read_attachment(&note.attachments[1]).unwrap().is_empty());
+    assert_eq!(
+        v.vault.service_key("hibp").unwrap().open_str().as_str(),
+        "invented-key"
+    );
+    drop(v);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let never = std::sync::atomic::AtomicBool::new(false);
+    for (name, content, expected) in [
+        ("text.kfx", Content::Text, b"a shared secret".to_vec()),
+        ("file.kfx", Content::File, vec![7u8; 150_000]),
+    ] {
+        let bytes = std::fs::read(from.join(name)).unwrap();
+        let read = |p: &str| {
+            kfx::decrypt(
+                &bytes[..],
+                &secret_string(p),
+                |_| Ok(Vec::new()),
+                &never,
+                |_| {},
+            )
+        };
+        assert!(read("not it").is_err());
+        let (meta, out) = read(password).unwrap();
+        assert_eq!(meta.content, content);
+        assert!(out == expected, "{name}");
+    }
+}

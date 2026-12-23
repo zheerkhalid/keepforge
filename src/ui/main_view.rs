@@ -126,6 +126,11 @@ pub struct Main {
     pub last_saved: Option<i64>,
     pub save_error: Option<String>,
     lock_pending: Option<bool>,
+    /// Locking: saving was tried once more after an earlier failure.
+    last_try: bool,
+    /// The changes kept from last time are in the vault now; the file they
+    /// waited in goes as soon as the vault is saved.
+    pub unsaved_taken: bool,
     pub health: Option<(u64, Report)>,
     health_running: Option<u64>,
     pub health_cancel: Arc<AtomicBool>,
@@ -168,6 +173,8 @@ impl Main {
             last_saved: None,
             save_error: None,
             lock_pending: None,
+            last_try: false,
+            unsaved_taken: false,
             health: None,
             health_running: None,
             health_cancel: Arc::new(AtomicBool::new(false)),
@@ -209,9 +216,68 @@ impl Main {
         if let Msg::Saved(result) = msg {
             self.saving = false;
             self.save_again = false;
-            if let Ok(done) = result {
-                self.v.saved(&done);
+            match result {
+                Ok(done) => {
+                    self.v.saved(&done);
+                    self.save_error = None;
+                }
+                Err(e) => self.save_error = Some(format!("{e:?}")),
             }
+        }
+    }
+
+    /// The last save failed: before locking it is tried once more.
+    pub fn wants_last_save(&mut self) -> bool {
+        self.save_error.is_some()
+            && self.v.path.is_some()
+            && !std::mem::replace(&mut self.last_try, true)
+    }
+
+    /// Before the vault is locked or the program closes: whatever is not in
+    /// the vault file (a save that failed, an edit that is still open) is
+    /// kept, encrypted, in the settings folder, and offered at the next
+    /// unlock. Returns what to tell the user.
+    pub fn keep_unsaved(&mut self, sh: &Shared) -> Option<String> {
+        self.v.path.as_ref()?;
+        let failed = self.save_error.is_some() || self.saving_in_flight();
+        let draft = self.with_open_edit(sh.now);
+        if !failed && draft.is_none() {
+            return None;
+        }
+        let what = if failed {
+            "Your last changes could not be saved to the vault file."
+        } else {
+            "An edit was still open."
+        };
+        let vault = draft.unwrap_or_else(|| self.v.vault.clone());
+        Some(match self.v.keep_unsaved(&sh.data_dir, vault) {
+            Ok(()) => {
+                format!("{what} They are kept, encrypted, and offered to you after you unlock.")
+                    .replace("open. They are", "open. It is")
+            }
+            Err(e) => format!("{what} Keeping a copy failed too: {e}"),
+        })
+    }
+
+    /// After unlocking: offers what [`Main::keep_unsaved`] kept.
+    pub fn offer_unsaved(&mut self, sh: &mut Shared) {
+        match self.v.unsaved(&sh.data_dir) {
+            None => {}
+            Some(Ok(theirs)) => {
+                let titles = crate::store::newer_items(&self.v.vault, &theirs);
+                if titles.is_empty() {
+                    self.v.drop_unsaved(&sh.data_dir);
+                } else {
+                    self.dialog = Some(Dialog::Unsaved(Box::new(theirs), titles));
+                }
+            }
+            Some(Err(path)) => sh.toast(
+                format!(
+                    "Changes that were not saved wait in {}, but that file belongs to an earlier password of this vault. It can be opened like a vault with that password.",
+                    path.display()
+                ),
+                true,
+            ),
         }
     }
 
@@ -266,6 +332,17 @@ impl Main {
                         self.v.saved(&done);
                         self.last_saved = Some(done.at);
                         self.save_error = None;
+                        self.last_try = false;
+                        if self.unsaved_taken {
+                            self.unsaved_taken = false;
+                            self.v.drop_unsaved(&sh.data_dir);
+                        }
+                        if let Some(e) = &done.backup_problem {
+                            sh.toast(
+                                format!("Saved, but the backup before it could not be made: {e}"),
+                                true,
+                            );
+                        }
                         if self.save_again {
                             self.save_again = false;
                             self.request_save(ctx, sh, false);
@@ -287,9 +364,6 @@ impl Main {
                 }
                 if !self.saving {
                     if let Some(close) = self.lock_pending.take() {
-                        if let Some(e) = &self.save_error {
-                            sh.toast(format!("The last change was not saved. {e}"), true);
-                        }
                         return Some(if close { Go::LockAndClose } else { Go::Lock });
                     }
                 }

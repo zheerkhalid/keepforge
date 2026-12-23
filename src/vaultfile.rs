@@ -236,6 +236,8 @@ pub enum VaultError {
     /// A key file is needed and none was given.
     KeyFileNeeded,
     /// Not enough memory to run the KDF.
+    /// Saving would make a file that is too large to be opened again.
+    TooLarge,
     OutOfMemory,
     Internal(String),
 }
@@ -273,6 +275,9 @@ impl std::fmt::Display for VaultError {
             }
             VaultError::OutOfMemory => f.write_str(
                 "There is not enough free memory to unlock this vault. Close some programs and try again.",
+            ),
+            VaultError::TooLarge => f.write_str(
+                "The vault would be larger than 1 GB, which KeepForge could not open again. Remove some attachments.",
             ),
             VaultError::Internal(e) => write!(f, "Unexpected error: {e}"),
         }
@@ -628,6 +633,15 @@ impl Sealer {
     }
 }
 
+/// A file larger than [`MAX_FILE_LEN`] would be refused when it is opened
+/// again, so it is not written in the first place.
+fn check_size(len: u64) -> Result<(), VaultError> {
+    if len > MAX_FILE_LEN {
+        return Err(VaultError::TooLarge);
+    }
+    Ok(())
+}
+
 /// Serializes and encrypts a vault. A fresh random nonce is used every time.
 pub fn encode(vault: &Vault, sealer: &Sealer) -> Result<Vec<u8>, VaultError> {
     // Plaintext: length prefix, CBOR, zero padding to a block multiple.
@@ -665,6 +679,7 @@ pub fn encode(vault: &Vault, sealer: &Sealer) -> Result<Vec<u8>, VaultError> {
         .map_err(|_| VaultError::Internal("encryption failed".into()))?;
 
     let att_total: usize = attachments.iter().map(|a| a.blob.len() + 8).sum();
+    check_size((HEADER_LEN + padded + 16 + att_total) as u64)?;
     let mut out = Vec::with_capacity(HEADER_LEN + padded + 16 + att_total);
     out.extend_from_slice(&head);
     out.extend_from_slice(plain.as_slice());
@@ -794,15 +809,18 @@ pub fn open(
 
 /// Re-encrypts every attachment from one key set to another (new password or
 /// new KDF settings mean a new salt and new keys).
+/// Either all of them change or, after an error, none.
 pub fn rekey_attachments(vault: &mut Vault, from: &Sealer, to: &Sealer) -> Result<(), VaultError> {
-    for item in &mut vault.items {
-        for a in &mut item.attachments {
-            let plain = open_attachment(&from.keys, &from.salt, a)?;
-            let (nonce, blob) = seal_blob(&to.keys, &to.salt, a.id, &plain);
-            a.nonce = nonce;
-            a.digest = Sha256::digest(&blob).into();
-            a.blob = Arc::new(blob);
-        }
+    let mut fresh = Vec::new();
+    for a in vault.items.iter().flat_map(|i| &i.attachments) {
+        let plain = open_attachment(&from.keys, &from.salt, a)?;
+        fresh.push(seal_blob(&to.keys, &to.salt, a.id, &plain));
+    }
+    let all = vault.items.iter_mut().flat_map(|i| &mut i.attachments);
+    for (a, (nonce, blob)) in all.zip(fresh) {
+        a.nonce = nonce;
+        a.digest = Sha256::digest(&blob).into();
+        a.blob = Arc::new(blob);
     }
     Ok(())
 }
@@ -1185,5 +1203,33 @@ pub(crate) mod tests {
         assert!(k.starts_with("KeepForge key file v1"));
         assert_ne!(*new_key_file(), *k);
         assert_ne!(key_file_digest(b"a"), key_file_digest(b"b"));
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_opened_again_is_not_written() {
+        assert_eq!(check_size(MAX_FILE_LEN), Ok(()));
+        assert_eq!(check_size(MAX_FILE_LEN + 1), Err(VaultError::TooLarge));
+    }
+
+    /// One attachment that cannot be read: none of the others changes keys.
+    #[test]
+    fn a_failed_change_of_keys_changes_no_attachment() {
+        let creds = |p: &str| Credentials::password_only(p);
+        let old = Sealer::create(&mut creds("a"), TEST_KDF).unwrap();
+        let new = Sealer::create(&mut creds("b"), TEST_KDF).unwrap();
+        let mut vault = Vault::new("V", 1);
+        let mut item = Item::new(Kind::Note, 1);
+        item.attachments
+            .push(seal_attachment(&old.keys, &old.salt, "good", b"good"));
+        let mut bad = seal_attachment(&old.keys, &old.salt, "bad", b"bad");
+        bad.nonce[0] ^= 1;
+        item.attachments.push(bad);
+        vault.items.push(item);
+        assert!(rekey_attachments(&mut vault, &old, &new).is_err());
+        let good = &vault.items[0].attachments[0];
+        assert_eq!(
+            &open_attachment(&old.keys, &old.salt, good).unwrap()[..],
+            b"good"
+        );
     }
 }

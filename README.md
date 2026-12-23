@@ -22,7 +22,7 @@ No account, no cloud, no telemetry: the vault is a single file you own, encrypte
   <img alt="Offline" src="https://img.shields.io/badge/works-fully%20offline-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square&logo=shield&logoColor=white" />
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-125%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-138%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -56,7 +56,9 @@ No account, no cloud, no telemetry: the vault is a single file you own, encrypte
 - Logins, cards, identities, secure notes, Wi-Fi and licence keys
 - Folders, tags, favourites, trash (it can empty itself), attachments by button or drag and drop
 - Password **history** for every item, with restore
-- Several vaults, rolling backups, merge when two PCs changed the file
+- Several vaults, merge when two PCs changed the file
+- Rolling backups, with **Restore a backup** on the unlock screen
+- Changes that could not be saved before a lock are kept, encrypted, and offered again
 
 </td>
 <td width="50%" valign="top">
@@ -177,6 +179,10 @@ No account, no cloud, no telemetry: the vault is a single file you own, encrypte
 <tr>
 <td width="50%" align="center"><b>Sorted by recently changed</b><br><img src="docs/screenshots/sorted.png" alt="List sorted by recently changed" /></td>
 <td width="50%" align="center"><b>Welcome</b><br><img src="docs/screenshots/welcome.png" alt="Welcome screen" /></td>
+</tr>
+<tr>
+<td width="50%" align="center"><b>Restore a backup</b><br><img src="docs/screenshots/backups.png" alt="The list of backups on the unlock screen" /></td>
+<td width="50%" align="center"><b>Changes that could not be saved</b><br><img src="docs/screenshots/unsaved.png" alt="Offer to restore unsaved changes after unlocking" /></td>
 </tr>
 </table>
 

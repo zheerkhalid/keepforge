@@ -5,7 +5,7 @@ use super::theme::{pal, pal_ctx, regular, semibold, Icon};
 use super::widgets;
 use crate::secret::SecretInput;
 use crate::settings::Settings;
-use crate::store::{OpenError, OpenVault};
+use crate::store::{Backup, OpenError, OpenVault};
 use crate::strength::{self, Strength};
 use crate::vaultfile::{self, Credentials, VaultError};
 use eframe::egui::{
@@ -439,7 +439,7 @@ impl CreateState {
             let start = Instant::now();
             if let Some(key_path) = key_path {
                 let text = vaultfile::new_key_file();
-                if let Err(e) = std::fs::write(&key_path, text.as_bytes()) {
+                if let Err(e) = crate::store::write_atomic(&key_path, text.as_bytes()) {
                     creds.wipe();
                     return Msg::Created(
                         Err(OpenError::Io(format!("Could not write the key file: {e}"))),
@@ -706,6 +706,12 @@ pub struct UnlockState {
     ask_unusual: Option<String>,
     attempt: u64,
     file_problem: Option<String>,
+    /// When the file was last looked at while it could not be used.
+    looked: Instant,
+    /// The list behind "Restore a backup…", while it is open.
+    backups: Option<Vec<Backup>>,
+    /// Whether there is any backup to offer.
+    has_backups: bool,
     demo: bool,
     focus: bool,
 }
@@ -743,6 +749,9 @@ impl UnlockState {
                 .and_then(|r| r.key_file.clone())
                 .map(PathBuf::from)
                 .filter(|k| needs_key_file && k.exists()),
+            has_backups: !crate::store::list_backups(&path).is_empty(),
+            looked: Instant::now(),
+            backups: None,
             path,
             name,
             password: SecretInput::new(),
@@ -778,8 +787,95 @@ impl UnlockState {
             ask_unusual: None,
             attempt: 0,
             file_problem: None,
+            looked: Instant::now(),
+            backups: None,
+            has_backups: true,
             demo: true,
             focus: true,
+        }
+    }
+
+    /// Opens the list of backups.
+    pub fn show_backups(&mut self, sh: &Shared) {
+        self.backups = Some(if self.demo {
+            crate::demo::backups(sh.now)
+        } else {
+            crate::store::list_backups(&self.path)
+        });
+    }
+
+    fn backups_dialog(&mut self, ctx: &egui::Context, sh: &mut Shared) {
+        let Some(list) = &self.backups else { return };
+        let p = pal_ctx(ctx);
+        let (mut close, mut pick) = (false, None);
+        let modal = egui::Modal::new(egui::Id::new("backups"))
+            .frame(widgets::modal_frame(ctx))
+            .show(ctx, |ui| {
+                ui.set_width(520.0);
+                ui.label(RichText::new("Restore a backup").font(semibold(19.0)));
+                ui.add_space(2.0);
+                ui.add(egui::Label::new(RichText::new("KeepForge keeps earlier versions of the vault next to it. Restoring one brings the vault back to how it was at that time. The present file is not deleted: it stays in the same folder under another name.").color(p.muted)).wrap());
+                ui.add_space(8.0);
+                if list.is_empty() {
+                    widgets::note(ui, "There are no backups of this vault.");
+                }
+                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    for (n, b) in list.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(436.0);
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    RichText::new(crate::util::fmt_datetime(b.saved))
+                                        .font(semibold(14.5)),
+                                );
+                                let text = match &b.problem {
+                                    Some(e) => e.clone(),
+                                    None => format!(
+                                        "saved {} · {}",
+                                        crate::util::ago(b.saved, sh.now),
+                                        crate::util::human_size(b.len)
+                                    ),
+                                };
+                                ui.add(egui::Label::new(RichText::new(text).size(12.5).color(if b.problem.is_some() { p.danger } else { p.muted })).wrap());
+                            });
+                            if b.problem.is_none()
+                                && widgets::ghost_button(ui, "Restore").clicked()
+                            {
+                                pick = Some(n);
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
+                ui.add_space(8.0);
+                widgets::note(ui, "A backup opens with the master password the vault had at that time.");
+                ui.add_space(6.0);
+                if widgets::ghost_button(ui, "Cancel").clicked() {
+                    close = true;
+                }
+            });
+        if let Some(b) = pick.and_then(|n| list.get(n)).cloned() {
+            if self.demo {
+                sh.toast("Demo: nothing is restored.", false);
+                self.backups = None;
+                return;
+            }
+            match crate::store::restore_backup(&self.path, &b.path, sh.now) {
+                Ok(_) => {
+                    *self = UnlockState::new(self.path.clone(), &sh.settings);
+                    sh.toast(
+                        format!(
+                            "The vault is back to {}. Unlock it to look inside.",
+                            crate::util::fmt_datetime(b.saved)
+                        ),
+                        false,
+                    );
+                }
+                Err(e) => sh.toast(e, true),
+            }
+        } else if close || modal.should_close() {
+            self.backups = None;
         }
     }
 
@@ -885,6 +981,15 @@ impl UnlockState {
         if wait.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        if self.file_problem.is_some() && !self.demo {
+            // A drive that was not ready yet, or a file another program had
+            // open: look again every few seconds.
+            if self.looked.elapsed().as_secs() >= 3 && self.backups.is_none() {
+                *self = UnlockState::new(self.path.clone(), &sh.settings);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        self.backups_dialog(ctx, sh);
         let mut submit = false;
         page(ctx, |ui| {
             ui.add_space((ui.available_height() * 0.16).clamp(10.0, 150.0));
@@ -905,7 +1010,7 @@ impl UnlockState {
                             widgets::line_label(ui, &self.name, semibold(22.0), p.text);
                             ui.label(RichText::new(Icon::LOCK.with("Locked")).color(p.muted));
                             if let Some(note) = &sh.lock_note {
-                                ui.label(RichText::new(note).size(12.5).color(p.faint));
+                                ui.add(egui::Label::new(RichText::new(note).size(12.5).color(p.faint)).wrap());
                             }
                         });
                         ui.add_space(12.0);
@@ -1012,6 +1117,12 @@ impl UnlockState {
                         ui.vertical_centered(|ui| {
                             if !self.busy && widgets::link(ui, "Open another vault").clicked() {
                                 go = Some(Go::Welcome);
+                            }
+                            if !self.busy
+                                && self.has_backups
+                                && widgets::link(ui, "Restore a backup…").clicked()
+                            {
+                                self.show_backups(sh);
                             }
                         });
                         });
